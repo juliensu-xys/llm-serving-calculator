@@ -37,6 +37,7 @@ details{margin-top:10px}summary{cursor:pointer;font-size:14px;font-weight:600;mi
 .read th,.read td{padding:9px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 .read th:first-child,.read td:first-child{text-align:left;white-space:normal}
 .read thead th{font-size:13px;color:var(--mut);font-weight:600}
+.read td.txt{white-space:normal;font-size:13px}
 .big{font-family:Outfit,Inter,sans-serif;font-size:clamp(26px,3vw,36px);font-weight:600}
 .status{font-size:14px;margin:4px 0;display:flex;gap:6px}.status b{flex:none}
 .bad{color:var(--warn)}.good{color:var(--ok)}
@@ -60,6 +61,7 @@ ul{padding-left:20px}li{margin:4px 0}
 <div><label for="w-o">Output per reply (tokens)</label><input id="w-o" type="number" min="1" value="1000"></div>
 <div><label for="w-u">Concurrent users</label><input id="w-u" type="number" min="1" value="50"></div>
 <div><label for="w-n">New prompt tokens per turn</label><input id="w-n" type="number" min="1" value="8000"></div>
+<div><label for="w-k">Sessions kept warm (active + idle)</label><input id="w-k" type="number" min="1" value="500"></div>
 <div><label for="w-kv">KV cache precision</label><select id="w-kv"><option value="fp8">FP8</option><option value="bf16">BF16</option></select></div>
 <div><label for="w-s">Speculative decoding gain</label><select id="w-s"><option value="1">Off (1.0×)</option><option value="1.6">MTP / draft (≈1.6×)</option><option value="2">Aggressive (≈2×)</option></select></div>
 </div></div>
@@ -84,6 +86,7 @@ ul{padding-left:20px}li{margin:4px 0}
 <li><b>Decode step</b> = max(memory time, compute time) + fixed per-step overhead. Memory time = (weights touched + KV read) ÷ (aggregate bandwidth × efficiency). For MoE models, the share of experts touched grows with batch size as 1 − (1 − active/total)<sup>batch</sup>, so at large batches the whole model is read every step. Compute = (2 × active params + attention FLOPs) × batch ÷ (FP8 FLOPS × efficiency).</li>
 <li><b>Per-user tok/s</b> = 1 ÷ step time. <b>Total tok/s</b> = that × users. Bigger memory doesn't raise per-user speed, but it allows more users, and that raises total throughput.</li>
 <li><b>Prefill under load:</b> each reply first processes its new prompt tokens (the rest comes from the prefix cache). Requests/s R = D ÷ (output + t<sub>p</sub> × D), where D is decode-only throughput and t<sub>p</sub> the rig's compute time for one prefill. Total tok/s = R × output. TTFT under load treats prefill as a priority queue: idle TTFT + ρ·t<sub>p</sub> ÷ (2(1 − ρ)), with ρ = R × t<sub>p</sub>.</li>
+<li><b>Offload tiers:</b> active users' KV cache always sits in HBM. Idle sessions (up to "sessions kept warm") fill spare HBM first, then CPU RAM (75% usable), then SSD (90% usable). A resumed session pays a reload over the GPU–host link or from SSD, and only its new tokens are prefilled. A session that fits in no tier re-processes its whole prompt, which raises prefill load and TTFT. Reload traffic, counting reads and write-backs, is checked against link and SSD bandwidth.</li>
 <li><b>Idle TTFT</b> = prefill FLOPs ÷ (FP8 FLOPS × prefill efficiency), plus one full read of the weights, on an otherwise idle rig. Under load it will be longer.</li>
 <li><b>Calibration:</b> default efficiencies were tuned so the model reproduces two published DeepSeek-R1 points on 8× B200: ~250 tok/s for a single user (with MTP) and ~36k tok/s total at 3,072 concurrent users (1k input, 2k output). With prefill included, the model gives ~265 tok/s and ~34.8k tok/s for those two points. Other models and GPUs are extrapolations. Treat results as ±30–50% planning numbers, not benchmarks.</li>
 </ul>
@@ -100,12 +103,12 @@ ul{padding-left:20px}li{margin:4px 0}
 
 <script>{
 const GPUS=[
-{id:'b300',n:'NVIDIA B300 (HGX)',mem:288,bw:8,fp8:4500,link:'nvlink'},
-{id:'b200',n:'NVIDIA B200 (HGX)',mem:180,bw:8,fp8:4500,link:'nvlink'},
-{id:'h200',n:'NVIDIA H200 SXM',mem:141,bw:4.8,fp8:1979,link:'nvlink'},
-{id:'h100',n:'NVIDIA H100 SXM',mem:80,bw:3.35,fp8:1979,link:'nvlink'},
-{id:'pro6000',n:'RTX PRO 6000 Blackwell',mem:96,bw:1.792,fp8:1000,link:'pcie'},
-{id:'custom',n:'Custom GPU',mem:100,bw:3,fp8:2000,link:'pcie'}];
+{id:'b300',n:'NVIDIA B300 (HGX)',mem:288,bw:8,fp8:4500,link:'nvlink',hl:100,dram:4096,ssd:61.4,ssdbw:100},
+{id:'b200',n:'NVIDIA B200 (HGX)',mem:180,bw:8,fp8:4500,link:'nvlink',hl:50,dram:2048,ssd:30.7,ssdbw:50},
+{id:'h200',n:'NVIDIA H200 SXM',mem:141,bw:4.8,fp8:1979,link:'nvlink',hl:50,dram:2048,ssd:30.7,ssdbw:50},
+{id:'h100',n:'NVIDIA H100 SXM',mem:80,bw:3.35,fp8:1979,link:'nvlink',hl:50,dram:2048,ssd:30.7,ssdbw:50},
+{id:'pro6000',n:'RTX PRO 6000 Blackwell',mem:96,bw:1.792,fp8:1000,link:'pcie',hl:50,dram:512,ssd:8,ssdbw:24},
+{id:'custom',n:'Custom GPU',mem:100,bw:3,fp8:2000,link:'pcie',hl:50,dram:512,ssd:8,ssdbw:24}];
 const MODELS=[
 {id:'kimik31',n:'Kimi K3.1 Pro (2.8T / 104B active)',tot:2800,act:104,kv:27648,cap:2048,af:5.0e6,ctx:1048576,prec:'nvfp4'},
 {id:'kimik3',n:'Kimi K3 (2.8T / 104B active)',tot:2800,act:104,kv:27648,cap:0,af:5.0e6,ctx:1048576,prec:'nvfp4'},
@@ -121,26 +124,27 @@ const MODELS=[
 {id:'custom',n:'Custom model',tot:70,act:70,kv:160000,cap:0,af:1e6,ctx:131072,prec:'fp8'}];
 const PREC={bf16:['BF16',2],fp8:['FP8',1],nvfp4:['NVFP4 / INT4',0.5625],mix:['Native FP4/FP8 mix',0.6]};
 const F=[['mem','Memory per GPU (GB)'],['bw','Bandwidth per GPU (TB/s)'],['fp8','Dense FP8 TFLOPS per GPU'],['tot','Total params (B)'],['act','Active params (B)'],['kv','KV bytes/token (BF16)'],['cap','Attended tokens cap (0 = full)'],['af','Attention FLOPs per context token']];
+const HF=[['hl','GPU–host link per GPU (GB/s)'],['dram','CPU RAM for KV cache (GB)'],['ssd','SSD for KV cache (TB)'],['ssdbw','SSD read bandwidth, total (GB/s)']];
 const DEF={a:{gpu:'pro6000',n:2,model:'dsv4flash'},b:{gpu:'b300',n:8,model:'dsv4flash'}};
 const $=id=>document.getElementById(id);
 const SC=[
-{id:'chat',n:'Chat assistant',p:2000,o:500,u:100,np:500,kv:'fp8',s:'1',d:'Short multi-turn chat with moderate replies and many concurrent users.'},
-{id:'coding',n:'Coding agent (IDE / CLI)',p:64000,o:2000,u:50,np:8000,kv:'fp8',s:'1.6',d:'Agent with files, tool results and history in context; generates diffs and tool calls.'},
-{id:'repo',n:'Repo-scale code review',p:200000,o:4000,u:10,np:200000,kv:'fp8',s:'1',d:'Large slices of a codebase in one prompt; few users, long prefill.'},
-{id:'swarm',n:'Agent swarm (parallel sub-agents)',p:32000,o:1000,u:300,np:32000,kv:'fp8',s:'1',d:'A planner fans out to hundreds of sub-agents at once; throughput matters most.'},
-{id:'rag',n:'RAG / document Q&A',p:16000,o:400,u:200,np:16000,kv:'fp8',s:'1',d:'Retrieved passages in the prompt, short answers, high concurrency.'},
-{id:'reason',n:'Reasoning / deep research',p:8000,o:16000,u:20,np:8000,kv:'fp8',s:'1.6',d:'Long thinking traces; output length dominates and decode speed is the experience.'},
-{id:'solo',n:'Single developer, fastest replies',p:8000,o:1000,u:1,np:8000,kv:'fp8',s:'1.6',d:'One user; shows the per-user speed ceiling of the rig.'},
-{id:'batch',n:'Offline batch (summaries, evals)',p:4000,o:300,u:2000,np:4000,kv:'fp8',s:'1',d:'Queue-driven jobs; only total throughput matters, latency does not.'},
+{id:'chat',n:'Chat assistant',p:2000,o:500,u:100,np:500,ks:2000,kv:'fp8',s:'1',d:'Short multi-turn chat with moderate replies and many concurrent users.'},
+{id:'coding',n:'Coding agent (IDE / CLI)',p:64000,o:2000,u:50,np:8000,ks:500,kv:'fp8',s:'1.6',d:'Agent with files, tool results and history in context; generates diffs and tool calls.'},
+{id:'repo',n:'Repo-scale code review',p:200000,o:4000,u:10,np:200000,ks:50,kv:'fp8',s:'1',d:'Large slices of a codebase in one prompt; few users, long prefill.'},
+{id:'swarm',n:'Agent swarm (parallel sub-agents)',p:32000,o:1000,u:300,np:32000,ks:1000,kv:'fp8',s:'1',d:'A planner fans out to hundreds of sub-agents at once; throughput matters most.'},
+{id:'rag',n:'RAG / document Q&A',p:16000,o:400,u:200,np:16000,ks:200,kv:'fp8',s:'1',d:'Retrieved passages in the prompt, short answers, high concurrency.'},
+{id:'reason',n:'Reasoning / deep research',p:8000,o:16000,u:20,np:8000,ks:100,kv:'fp8',s:'1.6',d:'Long thinking traces; output length dominates and decode speed is the experience.'},
+{id:'solo',n:'Single developer, fastest replies',p:8000,o:1000,u:1,np:8000,ks:10,kv:'fp8',s:'1.6',d:'One user; shows the per-user speed ceiling of the rig.'},
+{id:'batch',n:'Offline batch (summaries, evals)',p:4000,o:300,u:2000,np:4000,ks:2000,kv:'fp8',s:'1',d:'Queue-driven jobs; only total throughput matters, latency does not.'},
 {id:'custom',n:'Custom',d:'Your own values: editing any workload field switches here.'}];
-const WF=[['p','w-p'],['o','w-o'],['u','w-u'],['np','w-n'],['kv','w-kv'],['s','w-s']];
+const WF=[['p','w-p'],['o','w-o'],['u','w-u'],['np','w-n'],['ks','w-k'],['kv','w-kv'],['s','w-s']];
 const opt=(arr,sel)=>arr.map(x=>`<option value="${x.id}"${x.id===sel?' selected':''}>${x.n}</option>`).join('');
 $('rigs').innerHTML=['a','b'].map(k=>`<div class="card rig"><h3><i class="dot" style="background:var(--${k})"></i>Rig ${k.toUpperCase()}${k==='a'?' (current)':' (upgrade)'}</h3>
 <div class="row2"><div><label for="${k}-gpu">GPU</label><select id="${k}-gpu">${opt(GPUS,DEF[k].gpu)}</select></div><div><label for="${k}-n">Count</label><input id="${k}-n" type="number" min="1" value="${DEF[k].n}"></div></div>
 <label for="${k}-model">Model</label><select id="${k}-model">${opt(MODELS,DEF[k].model)}</select>
 <label for="${k}-prec">Weight precision</label><select id="${k}-prec">${Object.entries(PREC).map(([v,[t]])=>`<option value="${v}">${t}</option>`).join('')}</select>
-<details><summary>Numbers behind the preset</summary><div class="adv">${F.map(([f,t])=>`<div><label for="${k}-${f}">${t}</label><input id="${k}-${f}" type="number" step="any"></div>`).join('')}</div></details></div>`).join('');
-const fillG=k=>{const g=GPUS.find(x=>x.id===$(k+'-gpu').value);['mem','bw','fp8'].forEach(f=>$(k+'-'+f).value=g[f])};
+<details><summary>Numbers behind the preset</summary><div class="adv">${F.map(([f,t])=>`<div><label for="${k}-${f}">${t}</label><input id="${k}-${f}" type="number" step="any"></div>`).join('')}</div></details><details><summary>Offload tiers: CPU RAM and SSD</summary><div class="adv">${HF.map(([f,t])=>`<div><label for="${k}-${f}">${t}</label><input id="${k}-${f}" type="number" step="any" min="0"></div>`).join('')}</div><p class="note">Typical host configs (est.). Set a tier to 0 to turn it off.</p></details></div>`).join('');
+const fillG=k=>{const g=GPUS.find(x=>x.id===$(k+'-gpu').value);['mem','bw','fp8','hl','dram','ssd','ssdbw'].forEach(f=>$(k+'-'+f).value=g[f])};
 const fillM=k=>{const m=MODELS.find(x=>x.id===$(k+'-model').value);['tot','act','kv','cap','af'].forEach(f=>$(k+'-'+f).value=m[f]);$(k+'-prec').value=m.prec};
 const num=id=>{const v=parseFloat($(id).value);return isFinite(v)?v:0};
 function calc(k,as,wl){
@@ -152,26 +156,32 @@ function calc(k,as,wl){
  const BW=N*bw*1e12*as.bw,FL=N*fl*as.de,ov=(as.ov!==null?as.ov:(N===1?1.5:g.link==='nvlink'?3+0.25*N:3+1.5*(N-1)))/1000,att=Math.min(cAvg,cap),f=tot>0?act/tot:1;
  const dstep=b=>{const wb=Wa+(W-Wa)*(1-(1-f)**b),tm=(wb+b*att*kvB)/BW,tc=(2*act*1e9+af*att)*b/FL,t=Math.max(tm,tc)+ov;
   const se=1+(wl.s-1)*Math.max(0,1-tc/t),per=se/t,bound=tc>=tm&&tc>=ov?'compute':tm>=ov?'memory bandwidth':'per-step overhead';return{per,agg:per*b,bound}};
- const P=wl.p,Pn=Math.min(wl.n,P),pf=(2*act*1e9*Pn+af*Pn*Math.min(cap,Math.max(1,P-Pn/2)))/(N*fl*as.pe),ttft=pf+W/BW+ov;
- const step=b=>{const d=dstep(b),D=d.agg,Rq=D/(wl.o+pf*D),out=Rq*wl.o,rho=Rq*pf;
-  return{per:out/b,agg:out,ttft:ttft+rho*pf/(2*(1-rho)),pre:rho,dec:D,bound:rho>0.5?'prompt processing (prefill)':d.bound}};
+ const P=wl.p,Pn=Math.min(wl.n,P),pfx=n=>(2*act*1e9*n+af*n*Math.min(cap,Math.max(1,P-n/2)))/(N*fl*as.pe),pf=pfx(Pn),pfF=pfx(P),fx=W/BW+ov,ttft=pf+fx;
+ const hl=num(k+'-hl')*1e9,dram=num(k+'-dram')*1e9*0.75,ssd=num(k+'-ssd')*1e12*0.9,sbw=Math.min(num(k+'-ssdbw')*1e9,N*hl),tD=hl>0?kvU/(N*hl):Infinity,tS=sbw>0?kvU/sbw:Infinity;
+ const tier=b=>{const idle=Math.max(0,wl.ks-b),fit=c=>kvU>0?Math.max(0,Math.floor(c/kvU)):0,H=Math.min(idle,fit(usable-W-b*kvU)),Dm=Math.min(idle-H,hl>0?fit(dram):0),S=Math.min(idle-H-Dm,sbw>0?fit(ssd):0),M=idle-H-Dm-S;
+  const fr=idle>0?[H/idle,Dm/idle,S/idle,M/idle]:[1,0,0,0];return{H,Dm,S,M,fr}};
+ const step=b=>{const d=dstep(b),D=d.agg,t=tier(b),[fH,fD,fS,fM]=t.fr,pc=(1-fM)*pf+fM*pfF,Rq=D/(wl.o+pc*D),out=Rq*wl.o,rho=Rq*pc;
+  const ti=(1-fM)*pf+fD*tD+fS*tS+fM*pfF+fx,uD=hl>0?2*Rq*fD*kvU/(N*hl):0,uS=sbw>0?2*Rq*fS*kvU/sbw:0;
+  return{per:out/b,agg:out,ttft:ti+rho*pc/(2*(1-rho)),pre:rho,dec:D,tier:t,uD,uS,bound:rho>0.5?'prompt processing (prefill)':d.bound}};
  const users=Math.min(wl.u,maxU),cur=users>0?step(users):null,one=maxU>0?step(1):null,top=maxU>0?step(maxU):null;
  const sweep=[];if(maxU>0){for(let b=1;b<maxU;b*=2)sweep.push([b,step(b)]);sweep.push([maxU,top])}
- return{name:`${N}× ${g.n}`,model:mm.n.split(' (')[0],Pn,fits,W,usable,maxU,users,cur,one,top,ttft,ctxOver:cMax>mm.ctx&&mm.id!=='custom',mctx:mm.ctx,sweep}}
+ return{name:`${N}× ${g.n}`,model:mm.n.split(' (')[0],Pn,tD,tS,tR:pfF+fx,ks:wl.ks,fits,W,usable,maxU,users,cur,one,top,ttft,ctxOver:cMax>mm.ctx&&mm.id!=='custom',mctx:mm.ctx,sweep}}
 const fmt=(v,d=0)=>v==null||!isFinite(v)?'—':v>=1e4?Math.round(v).toLocaleString():v.toLocaleString(undefined,{maximumFractionDigits:d});
 const fT=s=>s==null||!isFinite(s)?'—':s<1?fmt(s*1000)+' ms':s<120?fmt(s,1)+' s':fmt(s/60,1)+' min';
 function status(r){const out=[];
  if(!r.fits)out.push(`<p class="status bad"><b>✕</b>Weights (${fmt(r.W/1e9)} GB) don't fit in ${fmt(r.usable/1e9)} GB of usable memory.</p>`);
  else{out.push(`<p class="status good"><b>✓</b>Fits: weights ${fmt(r.W/1e9)} GB of ${fmt(r.usable/1e9)} GB usable, room for ${fmt(r.maxU)} users at this context.</p>`);
   if(r.users<wl().u)out.push(`<p class="status bad"><b>!</b>The KV cache only holds ${fmt(r.maxU)} users; the rest would queue.</p>`)}
+ const c=r.cur;if(c){const t=c.tier,idle=t.H+t.Dm+t.S+t.M;if(t.M>0)out.push(`<p class="status bad"><b>!</b>${fmt(t.M/idle*100)}% of idle sessions fit in no tier and must re-process their full prompt.</p>`);if(c.uD>1||c.uS>1)out.push(`<p class="status bad"><b>!</b>Reload traffic needs ${fmt(Math.max(c.uD,c.uS)*100)}% of the ${c.uS>c.uD?'SSD':'CPU RAM link'} bandwidth; resumes will queue.</p>`)}
  if(r.ctxOver)out.push(`<p class="status bad"><b>!</b>Context exceeds this model's ${fmt(r.mctx)}-token window.</p>`);return out.join('')}
-const wl=()=>({p:Math.max(1,num('w-p')),o:Math.max(1,num('w-o')),u:Math.max(1,Math.round(num('w-u'))),n:Math.max(1,num('w-n')),kv:$('w-kv').value,s:parseFloat($('w-s').value)});
+const wl=()=>({p:Math.max(1,num('w-p')),o:Math.max(1,num('w-o')),u:Math.max(1,Math.round(num('w-u'))),n:Math.max(1,num('w-n')),ks:Math.max(1,Math.round(num('w-k'))),kv:$('w-kv').value,s:parseFloat($('w-s').value)});
 const asm=()=>({uf:num('x-uf'),bw:num('x-bw'),de:num('x-de'),pe:num('x-pe'),ov:$('x-ov').value===''?null:num('x-ov')});
 let R={};
 function render(){const w=wl(),a=asm();R={a:calc('a',a,w),b:calc('b',a,w)};const A=R.a,B=R.b;
  const ratio=(x,y)=>x&&y&&isFinite(x)&&isFinite(y)?fmt(y/x,1)+'×':'—';
- const rows=[[`Per-user speed at ${fmt(w.u)} users (tok/s)`,A.cur?.per,B.cur?.per,true],[`Total throughput at ${fmt(w.u)} users (tok/s)`,A.cur?.agg,B.cur?.agg],[`TTFT at ${fmt(w.u)} users (under load)`,A.cur?.ttft,B.cur?.ttft,'t'],[`Time for a ${fmt(w.o)}-token reply`,A.cur?w.o/A.cur.per:null,B.cur?w.o/B.cur.per:null,'t'],['Single-user speed (tok/s)',A.one?.per,B.one?.per],[`TTFT, ${fmt(A.Pn)} new tokens (idle)`,A.fits?A.ttft:null,B.fits?B.ttft:null,'t'],['Max users at this context',A.maxU,B.maxU],['Per-user speed at max users (tok/s)',A.top?.per,B.top?.per],['Total throughput at max users (tok/s)',A.top?.agg,B.top?.agg],['TTFT at max users (under load)',A.top?.ttft,B.top?.ttft,'t']];
- $('read').innerHTML=`<h2>Readout</h2><table><thead><tr><th></th><th style="color:var(--a)">Rig A</th><th style="color:var(--b)">Rig B</th><th>B advantage</th></tr></thead><tbody>${rows.map(([l,x,y,t])=>`<tr><td>${l}</td><td${t===true?' class="big"':''}>${t==='t'?fT(x):fmt(x,x<100?1:0)}</td><td${t===true?' class="big"':''}>${t==='t'?fT(y):fmt(y,y<100?1:0)}</td><td>${t==='t'?ratio(y,x):ratio(x,y)}</td></tr>`).join('')}</tbody></table>
+ const tt=r=>r.cur?`HBM ${fmt(r.cur.tier.H+Math.min(r.ks,r.users))}<br>RAM ${fmt(r.cur.tier.Dm)}<br>SSD ${fmt(r.cur.tier.S)}${r.cur.tier.M?'<br>none '+fmt(r.cur.tier.M):''}`:'—',rs=r=>r.fits?`RAM ${fT(r.tD)}<br>SSD ${fT(r.tS)}<br>recompute ${fT(r.tR)}`:'—';
+ const rows=[[`Per-user speed at ${fmt(w.u)} users (tok/s)`,A.cur?.per,B.cur?.per,true],[`Total throughput at ${fmt(w.u)} users (tok/s)`,A.cur?.agg,B.cur?.agg],[`TTFT at ${fmt(w.u)} users (under load)`,A.cur?.ttft,B.cur?.ttft,'t'],[`Time for a ${fmt(w.o)}-token reply`,A.cur?w.o/A.cur.per:null,B.cur?w.o/B.cur.per:null,'t'],['Single-user speed (tok/s)',A.one?.per,B.one?.per],[`TTFT, ${fmt(A.Pn)} new tokens (idle)`,A.fits?A.ttft:null,B.fits?B.ttft:null,'t'],['Max users at this context',A.maxU,B.maxU],['Per-user speed at max users (tok/s)',A.top?.per,B.top?.per],['Total throughput at max users (tok/s)',A.top?.agg,B.top?.agg],['TTFT at max users (under load)',A.top?.ttft,B.top?.ttft,'t'],[`Where ${fmt(w.ks)} warm sessions live`,tt(A),tt(B),'x'],['Resume one idle session',rs(A),rs(B),'x']];
+ $('read').innerHTML=`<h2>Readout</h2><table><thead><tr><th></th><th style="color:var(--a)">Rig A</th><th style="color:var(--b)">Rig B</th><th>B advantage</th></tr></thead><tbody>${rows.map(([l,x,y,t])=>`<tr><td>${l}</td><td${t===true?' class="big"':t==='x'?' class="txt"':''}>${t==='x'?x:t==='t'?fT(x):fmt(x,x<100?1:0)}</td><td${t===true?' class="big"':t==='x'?' class="txt"':''}>${t==='x'?y:t==='t'?fT(y):fmt(y,y<100?1:0)}</td><td>${t==='x'?'':t==='t'?ratio(y,x):ratio(x,y)}</td></tr>`).join('')}</tbody></table>
  <p class="note" style="margin-top:10px"><b style="color:var(--a)">A</b> ${A.name} · ${A.model}${A.cur?' · limited by '+A.cur.bound+' · '+fmt(A.cur.pre*100)+'% of GPU time on prefill':''}</p>${status(A)}
  <p class="note"><b style="color:var(--b)">B</b> ${B.name} · ${B.model}${B.cur?' · limited by '+B.cur.bound+' · '+fmt(B.cur.pre*100)+'% of GPU time on prefill':''}</p>${status(B)}`;
  drawAll();table();save()}
